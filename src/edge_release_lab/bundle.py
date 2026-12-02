@@ -103,7 +103,12 @@ def validate_manifest(manifest: dict) -> None:
             r"[0-9a-f]{64}", entry["sha256"]
         ):
             raise LabError("invalid file digest")
+    folded: set[str] = set()
     for name in files:
+        key = name.casefold()
+        if key in folded:
+            raise LabError("payload paths collide on case-insensitive filesystems")
+        folded.add(key)
         if any(str(parent) in files for parent in PurePosixPath(name).parents):
             raise LabError("file/directory path collision")
 
@@ -157,7 +162,10 @@ def build_bundle(
     }
     validate_manifest(manifest)
     raw = canonical(manifest)
-    data = _archive({**payload, "manifest.json": raw, "manifest.sig": key.sign(raw)})
+    try:
+        data = _archive({**payload, "manifest.json": raw, "manifest.sig": key.sign(raw)})
+    except (tarfile.TarError, ValueError) as exc:
+        raise LabError("payload path exceeds the USTAR archive limits") from exc
     if len(data) > MAX_BUNDLE:
         raise LabError("bundle too large")
     atomic_write(output, data, mode=0o644)

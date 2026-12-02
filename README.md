@@ -54,8 +54,9 @@ and key are byte-identical.
 | Process dies during activation/commit | Tested separately: next recovery restores previous commit |
 
 The device's readiness contract is a signed `health.py` program with a timeout and exit-code
-check. This runs a real subprocess. It is an application preflight, not proof that a long-lived
-service or GPU workload is healthy.
+check. This runs a real subprocess that can import payload modules; those modules cannot shadow
+the standard library, and the timeout kills the process group. It is an application preflight,
+not proof that a long-lived service or GPU workload is healthy.
 
 ## Architecture
 
@@ -86,7 +87,7 @@ POSIX lock prevents concurrent operations. Signature validation uses the establi
 | Release campaigns | Canary gate, fail-stop behavior, offline deferral, safe retry | Local inventory simulates connectivity; no network transport |
 | Device compatibility | Architecture / OS / exact optional L4T match | Simulated profiles by default; no CUDA ABI verification |
 | Recovery | Rollback, interrupted-update journal recovery, monotonic release sequence | Application-level only; no bootloader/rootfs A/B update |
-| Diagnostics | Bounded event tail, version, profile, disk space, trust-key hash | Local JSON export; no central telemetry service |
+| Diagnostics | Rotated event log, bounded export, version, profile, disk space, trust-key hash | Local JSON export; no central telemetry service |
 | CI / packaging | Python test matrix, lint, wheel, demo artifacts, Docker smoke | See Actions for actual run status |
 | Native ARM64 | C++ cross-build, binary reproducibility check, QEMU execution | CPU smoke test only; not Jetson hardware validation |
 | Hardware validation | Manual trusted-runner workflow and test plan | Requires a real Jetson; not run as part of this POC |

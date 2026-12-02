@@ -23,9 +23,15 @@ def _unique_pairs(pairs: list) -> dict:
     return result
 
 
+def _reject_constant(name: str) -> None:
+    raise LabError(f"JSON constant not allowed: {name}")
+
+
 def parse_json(data: bytes) -> dict:
     try:
-        value = json.loads(data, object_pairs_hook=_unique_pairs)
+        value = json.loads(data, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
+    except LabError:
+        raise
     except (ValueError, UnicodeError) as exc:
         raise LabError("invalid JSON") from exc
     if not isinstance(value, dict):

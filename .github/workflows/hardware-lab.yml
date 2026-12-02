@@ -18,12 +18,24 @@ jobs:
           test "$(uname -m)" = aarch64
           test -f /etc/nv_tegra_release
           cat /etc/nv_tegra_release
+      - name: Select Python 3.11 or 3.12
+        run: |
+          if command -v python3.12 >/dev/null 2>&1; then
+            py=python3.12
+          elif command -v python3.11 >/dev/null 2>&1; then
+            py=python3.11
+          else
+            echo "python3 on JetPack 6 is often 3.10. Install python3.11 or python3.12." >&2
+            exit 1
+          fi
+          "$py" -c 'import sys; assert sys.version_info >= (3, 11)'
+          echo "PYTHON=$py" >> "$GITHUB_ENV"
       - name: Isolated unprivileged smoke test
         run: |
-          python3 -m venv "$RUNNER_TEMP/edge-lab-${GITHUB_RUN_ID}"
+          "$PYTHON" -m venv "$RUNNER_TEMP/edge-lab-${GITHUB_RUN_ID}"
           . "$RUNNER_TEMP/edge-lab-${GITHUB_RUN_ID}/bin/activate"
-          pip install --require-hashes -r requirements-dev.lock
-          pip install --no-build-isolation --no-deps -e .
+          python -m pip install --require-hashes -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
           edge-lab probe --device-id jetson-lab
           pytest -q
           edge-lab demo --workdir "$RUNNER_TEMP/edge-demo-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

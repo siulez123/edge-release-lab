@@ -38,6 +38,12 @@ privilege separation and observation all matter.
 not committed. Recovery restores the previous committed state. After success, any different
 manifest needs a higher sequence. A deliberate code rollback is repackaged as a new release.
 
+**What if the failed release corrupts the previous files?** Rollback is not reported healthy
+until the previous tree matches the manifest stored at stage time and its readiness check
+passes. A hash or readiness failure is `rollback_unhealthy`, and the campaign stops. A crash
+is a different event (`interrupted_update_recovered`); a readiness failure is not recorded
+as a crash.
+
 **What if the canary is offline?** The gate has not passed, so promotion halts. An offline
 non-canary is deferred and the campaign remains incomplete.
 

@@ -20,12 +20,12 @@ quota-aware format and a mature update framework rather than simply removing the
 
 1. Acquire the per-device lock and recover any incomplete prior transaction.
 2. Verify signature, inventory, platform constraints and sequence policy.
-3. Write and fsync the candidate tree, then rename it into `releases/<manifest-sha256>`.
+3. Write and fsync the candidate tree, store the exact manifest bytes beside it, then rename the tree into `releases/<manifest-sha256>`.
 4. Persist `journal.json` containing previous and candidate state.
 5. Atomically replace the `current` symlink; fsync its parent directory.
-6. Run signed `health.py` in the candidate directory with a bounded timeout.
+6. Run signed `health.py` in the candidate directory with a bounded timeout. Isolated Python can import payload modules; the payload directory is appended to `sys.path` so it cannot shadow the standard library. The timeout kills the process group.
 7. On success, persist the new state, remove the journal, and fsync the directory.
-8. On readiness failure, restore the previous pointer and state, then verify previous readiness.
+8. On readiness failure, restore the previous pointer and state. This path is not recorded as a crash. Re-hash the previous tree against the manifest stored at stage time, then run its readiness check.
 
 **Commit point:** durable journal deletion. An interruption before it conservatively restores
 the previous version, including an interruption after writing the new state. This avoids
@@ -34,8 +34,10 @@ every installation; `edge-lab recover` also invokes it explicitly. `status` is r
 reports `recovery_required` rather than concealing an interrupted transaction.
 
 If the very first release fails, recovery restores an empty state with no current symlink.
-If the previous release fails its readiness check after rollback, the command reports
-`rollback_unhealthy` and the campaign stops; restoring a pointer is not labelled healthy.
+If the previous release fails its hash check or its readiness check after rollback, the command
+reports `rollback_unhealthy` and the campaign stops; restoring a pointer is not labelled healthy.
+Incomplete `.stage-*` directories left by a killed process are removed on the next locked
+install or recover. Committed and failed release directories are kept.
 Recovery after a process crash restores files/state, but does not itself run readiness. Run
 an idempotent install of the known-good bundle to verify it before resuming service.
 

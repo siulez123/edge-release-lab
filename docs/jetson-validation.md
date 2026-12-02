@@ -11,7 +11,9 @@ drivers, camera interfaces, thermals, boot configuration or power-loss behavior.
    package versions. Compare with NVIDIA's compatibility documentation for that exact BSP.
 3. Run `edge-lab probe --device-id jetson-lab-01` and confirm the reported architecture and
    `/etc/nv_tegra_release` value against the recorded inventory.
-4. Install the POC in an unprivileged environment and run its tests and local demo.
+4. Install the POC with Python 3.11 or 3.12. Ubuntu 22.04 on JetPack 6 often exposes only
+   Python 3.10 as `python3`, and this project will not install there. Run the tests and the
+   local demo as an unprivileged user.
 5. Build/run the native probe on real ARM64; then add a separate GPU readiness fixture that
    checks the intended CUDA runtime and an innocuous known workload.
 6. Add a service-manager adapter and verify a running service across restart and rollback.

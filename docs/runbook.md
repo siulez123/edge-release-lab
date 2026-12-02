@@ -41,8 +41,8 @@ edge-lab diagnostics --device device --out support-device-01.json
 The report contains the last 100 bounded events, committed/active release, pending recovery,
 profile, free disk space and trust-key fingerprint. It deliberately excludes environment
 variables, private keys, payload contents and subprocess output. Review device labels before
-sharing outside your team. The local event log is not tamper-evident and has no rotation;
-production requires storage quotas, rotation and authenticated export.
+sharing outside your team. The on-device event log is capped at 256 KiB and trimmed to the
+newest 128 KiB. It is not tamper-evident; production still needs quotas and authenticated export.
 
 ## Triage guide
 
@@ -53,13 +53,14 @@ production requires storage quotas, rotation and authenticated export.
 | Insufficient disk space | Preserve current and previous known-good releases; plan audited garbage collection |
 | Busy device | Find the active updater; do not delete its lock file |
 | Rolled back | Reproduce failing readiness on the same profile; inspect regression before republishing |
-| Rollback unhealthy | Stop deployment; restore service with an operator and capture diagnostics |
+| Rollback unhealthy | Stop deployment. The previous tree failed its stored-manifest hash check or its readiness check. Restore service with an operator and capture diagnostics |
 | Recovery required | Restore journal state, then verify known-good readiness |
 | Offline canary | Wait or explicitly select a reviewed alternate canary inventory |
 | Sequence replay | Verify release selection; ship an authorized new sequence if reverting code |
 
-Successful and failed release directories are retained for inspection. No automatic cleanup
-is implemented. An operator must manage retained evidence and available storage.
+Successful and failed release directories are retained for inspection. Incomplete `.stage-*`
+directories left by a killed updater are removed on the next locked install or recover.
+An operator must still manage retained releases and available storage.
 
 ## Feedback to developers
 

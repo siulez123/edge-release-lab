@@ -7,7 +7,7 @@ This is a portfolio POC, not a security-certified updater.
 | Corrupt or malicious transport | Signature and exact per-file hash inventory checked locally | No authenticated transport or download resumption |
 | Archive traversal / symlink attack | Strict regular-file allowlist; never extractall | Trusted local administrator must protect device directories |
 | Old release replay | Monotonic committed sequence | Local state can be rewritten by a privileged attacker |
-| Bad but correctly signed application | Readiness timeout, rollback and canary halt | Signed code can have external side effects; readiness is not a sandbox |
+| Bad but correctly signed application | Readiness timeout, rollback, previous-tree re-hash and canary halt | Signed code can have external side effects; readiness is not a sandbox |
 | Wrong platform release | OS, architecture, optional exact L4T gate | No GPU/driver ABI probing or model correctness checks |
 | Concurrent updates | Per-device nonblocking flock | No fleet-wide lock or multi-controller consensus |
 | Secret leakage in support report | Allowlisted fields and events; sanitized health environment | Device labels and version history remain operational metadata |
@@ -18,8 +18,8 @@ The updater, trust key, profile, state and application trees must be writable on
 trusted deployment account. An application account should have read/execute access only.
 The unprivileged local demo uses one account for convenience and does not enforce that
 production privilege separation. Signed readiness code runs with the updater's user
-permissions. The timeout kills that process, not an arbitrary tree of daemonized children.
-Do not run unknown signed payloads as root.
+permissions. The timeout kills that process group. A child that starts its own session can
+still outlive the check. Do not run unknown signed payloads as root.
 
 Excluded capabilities: secure boot provisioning, hardware attestation, hardware fingerprint
 binding, license enforcement, firmware flashing, rootfs A/B, remote enrollment, key revocation,

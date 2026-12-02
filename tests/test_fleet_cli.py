@@ -91,6 +91,30 @@ def test_cli_returns_structured_error_without_traceback(lab):
     assert "Traceback" not in result.stderr
 
 
+def test_corrupt_journal_is_structured_error(lab):
+    device = lab["device"]
+    device.install(lab["build"]())
+    (device.root / "journal.json").write_text('{"previous": {}}\n')
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "edge_release_lab.cli",
+            "recover",
+            "--device",
+            str(device.root),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr + result.stdout
+    payload = json.loads(result.stderr)
+    assert payload["status"] == "error"
+    assert "journal" in payload["error"]
+    assert device.status()["committed"]["sequence"] == 1
+
+
 def test_cli_rollback_is_nonzero(lab):
     result = subprocess.run(
         [

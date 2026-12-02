@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,17 +18,52 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .bundle import PRODUCT, VerifiedBundle, digest, verify_bundle
-from .common import LabError, atomic_write, read_json, sync_dir, write_json
+from .bundle import PRODUCT, VerifiedBundle, digest, validate_manifest, verify_bundle
+from .common import LabError, atomic_write, canonical, parse_json, read_json, sync_dir, write_json
+
+# Isolated Python ignores PYTHON* environment variables, so bytecode suppression
+# is set in the launcher itself. The payload directory is appended, not prepended,
+# so a file such as json.py cannot shadow the standard library.
+_HEALTH_LAUNCHER = """\
+import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path[:] = [item for item in sys.path if item not in ("", ".")]
+release = pathlib.Path(sys.argv[1]).resolve()
+script = release / "health.py"
+sys.path.append(str(release))
+globals_dict = {"__name__": "__main__", "__file__": str(script), "__package__": None}
+exec(compile(script.read_bytes(), str(script), "exec"), globals_dict)
+"""
+MAX_EVENT_BYTES = 256 * 1024
+EVENT_TAIL_BYTES = 128 * 1024
+_L4T_RELEASE = re.compile(r"R(\d+)\s+\(release\),\s*REVISION:\s*(\d+)\.(\d+)")
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def parse_l4t(text: str) -> str | None:
+    """Map NVIDIA `/etc/nv_tegra_release` text to MAJOR.MINOR.PATCH."""
+    match = _L4T_RELEASE.search(text)
+    if not match:
+        return None
+    return f"{match[1]}.{match[2]}.{match[3]}"
 
 
 def host_profile(device_id: str) -> dict:
     l4t_file = Path("/etc/nv_tegra_release")
-    l4t = None
-    if l4t_file.exists():
-        match = re.search(r"R(\d+).*REVISION:\s*(\d+\.\d+)", l4t_file.read_text())
-        if match:
-            l4t = f"{match[1]}.{match[2]}"
+    l4t = (
+        parse_l4t(l4t_file.read_text(encoding="utf-8", errors="replace"))
+        if l4t_file.is_file()
+        else None
+    )
     return {
         "device_id": device_id,
         "arch": platform.machine(),
@@ -105,10 +141,24 @@ class Device:
     def event(self, event: str, **fields) -> None:
         # Structured allowlist at call sites: no environment, keys, or payload output.
         record = {"time_ns": time.time_ns(), "event": event, **fields}
-        with (self.root / "events.jsonl").open("a") as handle:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        path = self.root / "events.jsonl"
+        with path.open("ab") as handle:
+            handle.write((json.dumps(record, sort_keys=True) + "\n").encode())
             handle.flush()
             os.fsync(handle.fileno())
+            size = handle.tell()
+        if size > MAX_EVENT_BYTES:
+            self._rotate_events(path)
+
+    def _rotate_events(self, path: Path) -> None:
+        data = path.read_bytes()
+        if len(data) <= EVENT_TAIL_BYTES:
+            return
+        tail = data[-EVENT_TAIL_BYTES:]
+        newline = tail.find(b"\n")
+        if newline != -1:
+            tail = tail[newline + 1 :]
+        atomic_write(path, tail, mode=0o600)
 
     def _switch(self, target: str | None) -> None:
         active = self.root / "current"
@@ -124,36 +174,107 @@ class Device:
         sync_dir(self.root)
 
     def _health(self, target: str, timeout: float) -> bool:
+        if not re.fullmatch(r"releases/[0-9a-f]{64}", target):
+            return False
+        release = self.root / target
         try:
-            result = subprocess.run(
-                [sys.executable, "-I", str(self.root / target / "health.py")],
-                cwd=self.root / target,
-                env={"PATH": os.defpath, "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1"},
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", _HEALTH_LAUNCHER, str(release)],
+                cwd=release,
+                env={"PATH": os.defpath, "LANG": "C"},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
+                start_new_session=True,
             )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, OSError):
+        except OSError:
             return False
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process.pid)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return False
+        return process.returncode == 0
+
+    def _reap_incomplete(self) -> None:
+        releases = self.root / "releases"
+        if releases.is_dir():
+            for child in releases.iterdir():
+                if child.name.startswith(".stage-"):
+                    shutil.rmtree(child)
+        leftover = self.root / ".current-next"
+        if leftover.is_symlink() or leftover.exists():
+            leftover.unlink()
+
+    @staticmethod
+    def _check_state(state: dict) -> None:
+        if not isinstance(state, dict) or set(state) != {
+            "manifest_digest",
+            "sequence",
+            "target",
+            "version",
+        }:
+            raise LabError("invalid release state")
+        if type(state["sequence"]) is not int or state["sequence"] < 0:
+            raise LabError("invalid release state")
+        version, digest_hex, target = state["version"], state["manifest_digest"], state["target"]
+        if target is None:
+            if version is not None or digest_hex is not None or state["sequence"] != 0:
+                raise LabError("invalid release state")
+            return
+        if (
+            not isinstance(version, str)
+            or not isinstance(digest_hex, str)
+            or not isinstance(target, str)
+            or state["sequence"] < 1
+            or not re.fullmatch(r"[0-9a-f]{64}", digest_hex)
+            or target != f"releases/{digest_hex}"
+        ):
+            raise LabError("invalid release state")
+
+    def _read_journal(self) -> dict | None:
+        journal = self.root / "journal.json"
+        if journal.is_symlink() or (journal.exists() and not journal.is_file()):
+            raise LabError("invalid update journal")
+        if not journal.is_file():
+            return None
+        pending = read_json(journal)
+        if (
+            not isinstance(pending, dict)
+            or set(pending) != {"candidate", "previous"}
+            or not isinstance(pending["candidate"], dict)
+            or not isinstance(pending["previous"], dict)
+        ):
+            raise LabError("invalid update journal")
+        self._check_state(pending["previous"])
+        return pending
+
+    def _clear_journal(self) -> None:
+        (self.root / "journal.json").unlink(missing_ok=True)
+        sync_dir(self.root)
 
     def _recover(self) -> bool:
-        journal = self.root / "journal.json"
-        if not journal.exists():
+        pending = self._read_journal()
+        if pending is None:
             return False
-        pending = read_json(journal)
-        self._switch(pending["previous"]["target"])
-        write_json(self.root / "state.json", pending["previous"])
-        self.event("interrupted_update_recovered", candidate=pending["candidate"]["version"])
-        journal.unlink()
-        sync_dir(self.root)
+        previous = pending["previous"]
+        candidate_version = pending["candidate"].get("version")
+        self._switch(previous["target"])
+        write_json(self.root / "state.json", previous)
+        self.event(
+            "interrupted_update_recovered",
+            candidate=candidate_version if isinstance(candidate_version, str) else None,
+        )
+        self._clear_journal()
         return True
 
     def recover(self) -> dict:
         with self.locked():
             self.profile()
+            self._reap_incomplete()
             recovered = self._recover()
             return {"status": "recovered" if recovered else "clean", **self._status()}
 
@@ -184,6 +305,7 @@ class Device:
             }
             if existing != set(bundle.files):
                 raise LabError("existing staged release inventory changed")
+            self._store_manifest(bundle)
             return target
         size = sum(len(data) for data in bundle.files.values())
         if shutil.disk_usage(self.root).free < size + 1024 * 1024:
@@ -199,21 +321,77 @@ class Device:
             sync_dir(temporary)
             os.replace(temporary, destination)
             sync_dir(destination.parent)
+            self._store_manifest(bundle)
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
         return target
+
+    def _store_manifest(self, bundle: VerifiedBundle) -> None:
+        raw = canonical(bundle.manifest)
+        if digest(raw) != bundle.manifest_digest:
+            raise LabError("manifest digest mismatch")
+        path = self.root / "manifests" / f"{bundle.manifest_digest}.json"
+        if path.exists():
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                raise LabError("stored manifest does not match signed manifest")
+            return
+        atomic_write(path, raw, mode=0o644)
+
+    def _verify_release(self, target: str, manifest_digest: str) -> None:
+        if target != f"releases/{manifest_digest}":
+            raise LabError("release target does not match its manifest")
+        manifest_path = self.root / "manifests" / f"{manifest_digest}.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            raise LabError("staged release is missing its signed manifest")
+        raw = manifest_path.read_bytes()
+        if digest(raw) != manifest_digest:
+            raise LabError("stored manifest failed integrity check")
+        manifest = parse_json(raw)
+        validate_manifest(manifest)
+        destination = self.root / target
+        if destination.is_symlink() or not destination.is_dir():
+            raise LabError("staged release directory missing")
+        found = set()
+        for child in destination.rglob("*"):
+            if child.is_symlink() or not (child.is_file() or child.is_dir()):
+                raise LabError("staged release contains a symlink or special file")
+            if child.is_dir():
+                continue
+            name = child.relative_to(destination).as_posix()
+            metadata = manifest["files"].get(name)
+            if metadata is None:
+                raise LabError(f"unexpected file in staged release: {name}")
+            content = child.read_bytes()
+            if len(content) != metadata["size"] or digest(content) != metadata["sha256"]:
+                raise LabError(f"staged release integrity check failed: {name}")
+            if (child.stat().st_mode & 0o777) != metadata["mode"]:
+                raise LabError(f"staged release mode changed: {name}")
+            found.add(name)
+        if found != set(manifest["files"]):
+            raise LabError("staged release inventory changed")
+
+    def _previous_ok(self, previous: dict, timeout: float) -> bool:
+        if previous["target"] is None:
+            return True
+        try:
+            self._verify_release(previous["target"], previous["manifest_digest"])
+        except LabError:
+            return False
+        return self._health(previous["target"], timeout)
 
     def install(self, path: Path, timeout: float = 5.0) -> dict:
         if not 0 < timeout <= 60:
             raise LabError("health timeout must be > 0 and <= 60 seconds")
         with self.locked():
             profile = self.profile()
+            self._reap_incomplete()
             self._recover()
             try:
                 bundle = verify_bundle(path, self.root / "release.pub")
                 self._compatible(bundle, profile)
                 previous = read_json(self.root / "state.json")
+                self._check_state(previous)
                 if bundle.manifest_digest == previous["manifest_digest"]:
                     self._stage(bundle)  # Validate the existing files, even for a no-op.
                     if self._status()["active_target"] != previous["target"]:
@@ -236,11 +414,14 @@ class Device:
                 self._switch(target)
                 self.event("candidate_activated", version=candidate["version"])
                 if not self._health(target, timeout):
-                    self._recover()
-                    previous_healthy = previous["target"] is None or self._health(
-                        previous["target"], timeout
+                    self._switch(previous["target"])
+                    write_json(self.root / "state.json", previous)
+                    self._clear_journal()
+                    status = (
+                        "rolled_back"
+                        if self._previous_ok(previous, timeout)
+                        else "rollback_unhealthy"
                     )
-                    status = "rolled_back" if previous_healthy else "rollback_unhealthy"
                     self.event(
                         status,
                         rejected_version=candidate["version"],

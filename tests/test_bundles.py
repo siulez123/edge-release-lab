@@ -158,6 +158,31 @@ def test_duplicate_json_key_rejected():
         parse_json(b'{"sequence":1,"sequence":2}')
 
 
+def test_nonfinite_json_rejected():
+    with pytest.raises(LabError, match="JSON constant"):
+        parse_json(b'{"sequence": NaN}')
+
+
+def test_case_insensitive_path_collision_rejected(lab):
+    path = lab["build"]()
+    content = entries(path)
+    manifest = parse_json(content["manifest.json"])
+    manifest["files"]["App.py"] = dict(manifest["files"]["app.py"])
+    content["manifest.json"] = canonical(manifest)
+    content["manifest.sig"] = load_private(lab["keys"] / "signing.key").sign(
+        content["manifest.json"]
+    )
+    path.write_bytes(_archive(content))
+    with pytest.raises(LabError, match="case-insensitive"):
+        verify_bundle(path, lab["keys"] / "release.pub")
+
+
+def test_overlong_filename_is_operator_error(lab):
+    (lab["source"] / ("n" * 180)).write_text("x")
+    with pytest.raises(LabError, match="USTAR"):
+        lab["build"]()
+
+
 def test_missing_health_contract_rejected(lab):
     (lab["source"] / "health.py").unlink()
     with pytest.raises(LabError, match="health.py"):

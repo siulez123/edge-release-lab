@@ -2,13 +2,14 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections import namedtuple
 
 import pytest
 
 from edge_release_lab.common import LabError, read_json
 from edge_release_lab.demo import UNHEALTHY
-from edge_release_lab.device import Device
+from edge_release_lab.device import Device, parse_l4t
 
 
 def test_happy_path_and_idempotent_retry(lab):
@@ -29,6 +30,9 @@ def test_failed_readiness_restores_previous_release(lab):
     assert result["status"] == "rolled_back"
     assert device.status() == before
     assert not (device.root / "journal.json").exists()
+    events = (device.root / "events.jsonl").read_text()
+    assert "rolled_back" in events
+    assert "interrupted_update_recovered" not in events
 
 
 def test_failed_first_install_leaves_no_active_release(lab):
@@ -115,6 +119,7 @@ device.install(Path(sys.argv[2]))
     assert result.returncode == 77
     assert device.status()["recovery_required"] is True
     assert device.recover()["status"] == "recovered"
+    assert "interrupted_update_recovered" in (device.root / "events.jsonl").read_text()
     assert device.status() == before
     assert device.recover()["status"] == "clean"
     assert device.install(bundle)["status"] == "installed"
@@ -190,3 +195,87 @@ def test_pointer_mismatch_detected_on_retry(lab):
     os.unlink(device.root / "current")
     with pytest.raises(LabError, match="pointer"):
         device.install(bundle)
+
+
+def test_l4t_parser_reads_tegra_release():
+    jetpack_62 = (
+        "# R36 (release), REVISION: 4.3, GCID: 38968081, BOARD: generic, "
+        "EABI: aarch64, DATE: Wed Jan  8 01:49:37 UTC 2025\n"
+    )
+    assert parse_l4t(jetpack_62) == "36.4.3"
+    assert (
+        parse_l4t("# R35 (release), REVISION: 4.1, GCID: 1, BOARD: t186ref, EABI: aarch64, DATE: x")
+        == "35.4.1"
+    )
+    assert parse_l4t("not a jetson\n") is None
+
+
+def test_readiness_imports_payload_without_shadowing_stdlib(lab):
+    (lab["source"] / "json.py").write_text("raise RuntimeError('shadowed')\n")
+    health = b'import json, app\nassert json.dumps({"ok": True}) == \'{"ok": true}\'\n'
+    device = lab["device"]
+    assert device.install(lab["build"](health=health))["status"] == "installed"
+    release = device.root / device.status()["active_target"]
+    assert list(release.rglob("*.pyc")) == []
+    assert not (release / "__pycache__").exists()
+
+
+def test_readiness_timeout_kills_child_processes(lab):
+    marker = lab["root"] / "child-survived"
+    health = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "if os.fork() == 0:\n"
+        "    time.sleep(1.0)\n"
+        f"    Path({str(marker)!r}).write_text('alive')\n"
+        "    os._exit(0)\n"
+        "time.sleep(30)\n"
+    ).encode()
+    device = lab["device"]
+    device.install(lab["build"]())
+    result = device.install(lab["build"](2, health=health), timeout=0.2)
+    assert result["status"] == "rolled_back"
+    deadline = time.time() + 1.4
+    while time.time() < deadline and not marker.exists():
+        time.sleep(0.05)
+    assert not marker.exists()
+
+
+def test_rollback_detects_corrupted_previous_release(lab):
+    device = lab["device"]
+    device.install(lab["build"]())
+    previous = device.status()["committed"]["target"]
+    health = f"""
+from pathlib import Path
+previous = Path("../..") / {previous!r}
+(previous / "app.py").write_bytes(b"corrupted")
+(previous / "health.py").write_bytes(b"print('ok')\\n")
+raise SystemExit(1)
+""".encode()
+    result = device.install(lab["build"](2, health=health))
+    assert result["status"] == "rollback_unhealthy"
+    assert device.status()["committed"]["sequence"] == 1
+    assert (device.root / "current" / "app.py").read_bytes() == b"corrupted"
+    assert "interrupted_update_recovered" not in (device.root / "events.jsonl").read_text()
+
+
+def test_incomplete_stage_is_reaped_on_next_update(lab):
+    device = lab["device"]
+    stale = device.root / "releases" / ".stage-leftover"
+    stale.mkdir()
+    (stale / "partial").write_text("x")
+    device.status()
+    assert stale.exists()
+    device.install(lab["build"]())
+    assert not stale.exists()
+
+
+def test_event_log_rotates(lab, monkeypatch):
+    monkeypatch.setattr("edge_release_lab.device.MAX_EVENT_BYTES", 4096)
+    monkeypatch.setattr("edge_release_lab.device.EVENT_TAIL_BYTES", 2048)
+    device = lab["device"]
+    for index in range(200):
+        device.event("noise", index=index, padding="x" * 80)
+    assert (device.root / "events.jsonl").stat().st_size <= 4096
+    last = json.loads((device.root / "events.jsonl").read_text().splitlines()[-1])
+    assert last["index"] == 199

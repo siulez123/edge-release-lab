@@ -136,7 +136,18 @@ def test_provisioning_is_idempotent_but_identity_cannot_change(lab):
         device.provision({**lab["profile"], "device_id": "changed"}, lab["keys"] / "release.pub")
 
 
-def test_physical_profile_cannot_fake_host(lab):
+def test_physical_profile_cannot_fake_host(lab, monkeypatch):
+    # Keep the mismatch deterministic even when this suite runs on a real Jetson.
+    monkeypatch.setattr(
+        "edge_release_lab.device.host_profile",
+        lambda device_id: {
+            **lab["profile"],
+            "device_id": device_id,
+            "arch": "x86_64",
+            "l4t": None,
+            "simulated": False,
+        },
+    )
     with pytest.raises(LabError, match="does not match"):
         Device(lab["root"] / "physical").provision(
             {**lab["profile"], "simulated": False}, lab["keys"] / "release.pub"

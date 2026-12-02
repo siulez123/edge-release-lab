@@ -1,0 +1,7 @@
+{
+  "device_id": "simulated-orin-01",
+  "arch": "aarch64",
+  "os": "linux",
+  "l4t": "36.4.0",
+  "simulated": true
+}

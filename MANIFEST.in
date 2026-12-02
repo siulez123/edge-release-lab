@@ -1,0 +1,6 @@
+include requirements.lock requirements-dev.lock
+recursive-include tests *.py
+recursive-include examples *.py *.json
+recursive-include docs *.md *.html *.json
+recursive-include native *.cpp *.cmake *.txt *.md
+recursive-include deploy *.service

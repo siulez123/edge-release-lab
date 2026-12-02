@@ -1,0 +1,181 @@
+import json
+import os
+import subprocess
+import sys
+from collections import namedtuple
+
+import pytest
+
+from edge_release_lab.common import LabError, read_json
+from edge_release_lab.demo import UNHEALTHY
+from edge_release_lab.device import Device
+
+
+def test_happy_path_and_idempotent_retry(lab):
+    bundle = lab["build"]()
+    device = lab["device"]
+    assert device.install(bundle)["status"] == "installed"
+    before = device.status()
+    assert device.install(bundle)["status"] == "unchanged"
+    assert device.status() == before
+    assert before["active_target"] == before["committed"]["target"]
+
+
+def test_failed_readiness_restores_previous_release(lab):
+    device = lab["device"]
+    device.install(lab["build"]())
+    before = device.status()
+    result = device.install(lab["build"](2, health=UNHEALTHY))
+    assert result["status"] == "rolled_back"
+    assert device.status() == before
+    assert not (device.root / "journal.json").exists()
+
+
+def test_failed_first_install_leaves_no_active_release(lab):
+    device = lab["device"]
+    assert device.install(lab["build"](health=UNHEALTHY))["status"] == "rolled_back"
+    assert device.status()["active_target"] is None
+    assert device.status()["committed"]["sequence"] == 0
+
+
+def test_timeout_rolls_back(lab):
+    device = lab["device"]
+    device.install(lab["build"]())
+    result = device.install(lab["build"](2, health=b"import time; time.sleep(30)"), timeout=0.1)
+    assert result["status"] == "rolled_back"
+    assert device.status()["committed"]["sequence"] == 1
+
+
+@pytest.mark.parametrize("constraints", [{"arch": "x86_64"}, {"l4t": "35.5.0"}])
+def test_incompatible_bundle_never_activated(lab, constraints):
+    with pytest.raises(LabError, match="incompatible"):
+        lab["device"].install(lab["build"](**constraints))
+    assert lab["device"].status()["active_target"] is None
+
+
+def test_compatible_exact_l4t(lab):
+    assert (
+        lab["device"].install(lab["build"](arch="aarch64", l4t="36.4.0"))["status"] == "installed"
+    )
+
+
+def test_replay_rejected_and_equal_sequence_cannot_replace_payload(lab):
+    old = lab["build"]().read_bytes()
+    device = lab["device"]
+    device.install(lab["build"](2))
+    replay = lab["root"] / "old.bundle"
+    replay.write_bytes(old)
+    with pytest.raises(LabError, match="high-water"):
+        device.install(replay)
+    with pytest.raises(LabError, match="high-water"):
+        device.install(lab["build"](2, version="9.0.0"))
+    assert device.status()["committed"]["sequence"] == 2
+
+
+def test_disk_full_does_not_change_current_release(lab, monkeypatch):
+    device = lab["device"]
+    device.install(lab["build"]())
+    before = device.status()
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr("edge_release_lab.device.shutil.disk_usage", lambda _: usage(100, 99, 1))
+    with pytest.raises(LabError, match="free space"):
+        device.install(lab["build"](2))
+    assert device.status() == before
+
+
+def test_concurrent_operation_rejected(lab):
+    with lab["device"].locked(), pytest.raises(LabError, match="busy"):
+        Device(lab["device"].root).install(lab["build"]())
+
+
+@pytest.mark.parametrize("point", ["after_activation", "after_state_write"])
+def test_real_process_death_recovers_previous_commit(lab, point):
+    device = lab["device"]
+    device.install(lab["build"]())
+    before = device.status()
+    bundle = lab["build"](2)
+    # A separate process exits without cleanup at a durable transaction boundary.
+    script = """
+import os, sys
+from pathlib import Path
+import edge_release_lab.device as module
+device = module.Device(Path(sys.argv[1]))
+if sys.argv[3] == "after_activation":
+    device._health = lambda *args: os._exit(77)
+else:
+    original = module.write_json
+    def interrupted(path, value):
+        original(path, value)
+        if path.name == "state.json" and value["sequence"] == 2:
+            os._exit(77)
+    module.write_json = interrupted
+device.install(Path(sys.argv[2]))
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(device.root), str(bundle), point])
+    assert result.returncode == 77
+    assert device.status()["recovery_required"] is True
+    assert device.recover()["status"] == "recovered"
+    assert device.status() == before
+    assert device.recover()["status"] == "clean"
+    assert device.install(bundle)["status"] == "installed"
+
+
+def test_corrupt_existing_release_not_silently_reused(lab):
+    device = lab["device"]
+    bundle = lab["build"]()
+    device.install(bundle)
+    (device.root / "current/app.py").write_text("corrupted")
+    with pytest.raises(LabError, match="corrupt"):
+        device.install(bundle)
+
+
+def test_provisioning_is_idempotent_but_identity_cannot_change(lab):
+    device = lab["device"]
+    assert device.provision(lab["profile"], lab["keys"] / "release.pub")["status"] == "unchanged"
+    with pytest.raises(LabError, match="different identity"):
+        device.provision({**lab["profile"], "device_id": "changed"}, lab["keys"] / "release.pub")
+
+
+def test_physical_profile_cannot_fake_host(lab):
+    with pytest.raises(LabError, match="does not match"):
+        Device(lab["root"] / "physical").provision(
+            {**lab["profile"], "simulated": False}, lab["keys"] / "release.pub"
+        )
+
+
+def test_diagnostics_exclude_host_secrets(lab, monkeypatch):
+    monkeypatch.setenv("SECRET_API_TOKEN", "do-not-export-this")
+    lab["device"].install(lab["build"]())
+    path = lab["root"] / "diagnostics.json"
+    lab["device"].diagnostics(path)
+    text = path.read_text()
+    assert "do-not-export-this" not in text
+    assert "SECRET_API_TOKEN" not in text
+    assert "signing.key" not in text
+    assert read_json(path)["status"]["committed"]["sequence"] == 1
+
+
+def test_health_does_not_inherit_credentials(lab, monkeypatch):
+    monkeypatch.setenv("SECRET_API_TOKEN", "secret")
+    health = b"import os; assert 'SECRET_API_TOKEN' not in os.environ"
+    assert lab["device"].install(lab["build"](health=health))["status"] == "installed"
+
+
+def test_diagnostics_tail_is_bounded(lab):
+    device = lab["device"]
+    with (device.root / "events.jsonl").open("a") as handle:
+        for index in range(2000):
+            handle.write(json.dumps({"event": "test", "index": index, "padding": "x" * 80}) + "\n")
+    device.diagnostics(lab["root"] / "diagnostics.json")
+    report = read_json(lab["root"] / "diagnostics.json")
+    assert len(report["events"]) == 100
+    assert report["events"][-1]["index"] == 1999
+
+
+def test_pointer_mismatch_detected_on_retry(lab):
+    device = lab["device"]
+    bundle = lab["build"]()
+    device.install(bundle)
+    os.unlink(device.root / "current")
+    with pytest.raises(LabError, match="pointer"):
+        device.install(bundle)

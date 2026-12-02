@@ -1,0 +1,93 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install locked dependencies and project
+        run: |
+          python -m pip install --require-hashes -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e .
+      - name: Lint and format
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Failure-oriented test suite
+        run: pytest --cov=edge_release_lab --cov-report=term-missing --cov-report=xml --junitxml=test-results.xml
+      - name: Build wheel and source distribution
+        run: python -m build --no-isolation
+      - name: Run end-to-end demo
+        run: edge-lab demo --workdir .lab/ci-demo
+      - name: Collect evidence (never private keys)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-python-${{ matrix.python }}
+          path: |
+            test-results.xml
+            coverage.xml
+            .lab/ci-demo/report.html
+            .lab/ci-demo/report.json
+            .lab/ci-demo/failed-campaign.json
+            .lab/ci-demo/resumed-campaign.json
+            dist/*.whl
+            dist/*.tar.gz
+          include-hidden-files: true
+          retention-days: 14
+  arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-aarch64-linux-gnu qemu-user cmake
+      - name: Build ARM64 twice and compare binaries
+        run: |
+          cmake -S native -B build/arm64-a -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=aarch64-toolchain.cmake
+          cmake --build build/arm64-a
+          cmake -S native -B build/arm64-b -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=aarch64-toolchain.cmake
+          cmake --build build/arm64-b
+          cmp build/arm64-a/telemetry-probe build/arm64-b/telemetry-probe
+          file build/arm64-a/telemetry-probe
+      - name: Execute CPU self-test through QEMU
+        run: ctest --test-dir build/arm64-a --output-on-failure
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arm64-cpu-probe
+          path: build/arm64-a/telemetry-probe
+          retention-days: 14
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build non-root runtime
+        run: docker build -t edge-release-lab:ci .
+      - name: Run without network
+        run: docker run --rm --network none edge-release-lab:ci

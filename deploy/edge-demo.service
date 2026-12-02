@@ -1,0 +1,31 @@
+# Reference only: review ownership and integrate service restart into the transaction first.
+[Unit]
+Description=Edge Release Lab telemetry demonstration
+After=local-fs.target
+ConditionPathExists=/var/lib/edge-release-lab/current/app.py
+
+[Service]
+Type=simple
+User=edge-demo
+Group=edge-demo
+WorkingDirectory=/var/lib/edge-release-lab/current
+ExecStart=/usr/bin/python3 -I /var/lib/edge-release-lab/current/app.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

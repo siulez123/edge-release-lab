@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.16)
+project(edge_telemetry_probe LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+add_executable(telemetry-probe telemetry_probe.cpp)
+target_compile_options(telemetry-probe PRIVATE -Wall -Wextra -Werror
+    "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/src")
+enable_testing()
+add_test(NAME native-self-test COMMAND telemetry-probe --self-test)

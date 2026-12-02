@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edge-release-lab"
+version = "0.1.0"
+description = "Offline-first signed application releases with transactional activation and fleet failure gates"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "José Ferreira"}]
+dependencies = ["cryptography==51.0.0"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "pytest-cov==7.1.0", "ruff==0.17.6", "build==1.6.1", "setuptools==80.9.0"]
+
+[project.scripts]
+edge-lab = "edge_release_lab.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".lab", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

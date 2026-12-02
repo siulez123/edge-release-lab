@@ -1,0 +1,34 @@
+name: Optional physical Jetson lab
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  physical-smoke:
+    if: github.ref == 'refs/heads/main'
+    environment: hardware-lab
+    runs-on: [self-hosted, Linux, ARM64, jetson-lab]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Confirm this is a Jetson lab host
+        run: |
+          test "$(uname -m)" = aarch64
+          test -f /etc/nv_tegra_release
+          cat /etc/nv_tegra_release
+      - name: Isolated unprivileged smoke test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/edge-lab-${GITHUB_RUN_ID}"
+          . "$RUNNER_TEMP/edge-lab-${GITHUB_RUN_ID}/bin/activate"
+          pip install --require-hashes -r requirements-dev.lock
+          pip install --no-build-isolation --no-deps -e .
+          edge-lab probe --device-id jetson-lab
+          pytest -q
+          edge-lab demo --workdir "$RUNNER_TEMP/edge-demo-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Native ARM64 CPU self-test
+        run: |
+          cmake -S native -B "$RUNNER_TEMP/edge-native-${GITHUB_RUN_ID}" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/edge-native-${GITHUB_RUN_ID}"
+          ctest --test-dir "$RUNNER_TEMP/edge-native-${GITHUB_RUN_ID}" --output-on-failure
